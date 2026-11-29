@@ -1,0 +1,2 @@
+// Producer: fetches pages, stores markup in S3 and announces it on SQS.
+// All dependencies come from the root build.gradle.

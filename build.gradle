@@ -1,0 +1,97 @@
+plugins {
+    id 'org.springframework.boot' version '4.1.1' apply false
+    id 'io.spring.dependency-management' version '1.1.7' apply false
+    id 'com.diffplug.spotless' version '8.12.0'
+}
+
+// Gives the root project `check` and `build`, so `./gradlew build` also runs spotlessCheck.
+apply plugin: 'base'
+
+// Where Spotless downloads its formatters from.
+repositories {
+    mavenCentral()
+}
+
+// Code formatting for the whole repo:
+//   ./gradlew spotlessApply   reformats everything
+//   ./gradlew spotlessCheck   fails if anything is not formatted (runs as part of `check` and `build`)
+spotless {
+    // Same result on every OS, whatever git's autocrlf setting is.
+    lineEndings = com.diffplug.spotless.LineEnding.UNIX
+
+    java {
+        target '*/src/**/*.java'
+        // The Eclipse formatter only lays out code, so these two steps look after the imports.
+        importOrder('\\#', '')
+        removeUnusedImports()
+        // The formatter profile exported from Eclipse.
+        eclipse('4.41').configFile('eclipse-code-format.xml')
+        forbidWildcardImports()
+        // Wrap a hand-formatted block in "// spotless:off" ... "// spotless:on" to leave it untouched.
+        toggleOffOn()
+    }
+    groovyGradle {
+        target '*.gradle', '*/*.gradle'
+        greclipse().configFile('gradle/spotless/greclipse.properties')
+    }
+    format 'misc', {
+        target '*.md', '*.yml', '.gitignore', '.dockerignore', 'Dockerfile', 'localstack/*.sh', 'seeds/*.txt',
+                '*/src/main/resources/*.yml', 'test-site/*.conf', 'test-site/**/*.html'
+        trimTrailingWhitespace()
+        leadingTabsToSpaces()
+        endWithNewline()
+    }
+}
+
+subprojects {
+    apply plugin: 'java'
+    apply plugin: 'org.springframework.boot'
+    apply plugin: 'io.spring.dependency-management'
+
+    group = 'org.carlos'
+    version = '0.1.0-SNAPSHOT'
+
+    java {
+        toolchain {
+            languageVersion = JavaLanguageVersion.of(21)
+        }
+    }
+
+    repositories {
+        mavenCentral()
+    }
+
+    dependencyManagement {
+        imports {
+            mavenBom 'software.amazon.awssdk:bom:2.59.10'
+        }
+    }
+
+    dependencies {
+        implementation 'org.springframework.boot:spring-boot-starter'
+        implementation 'org.springframework.boot:spring-boot-starter-json'
+        implementation 'software.amazon.awssdk:sqs'
+        implementation 'software.amazon.awssdk:s3'
+
+        // Lombok works at compile time only, so it is not packaged in the jars. Spring Boot manages its version.
+        compileOnly 'org.projectlombok:lombok'
+        annotationProcessor 'org.projectlombok:lombok'
+        testCompileOnly 'org.projectlombok:lombok'
+        testAnnotationProcessor 'org.projectlombok:lombok'
+
+        testImplementation 'org.springframework.boot:spring-boot-starter-test'
+        testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+    }
+
+    tasks.withType(JavaCompile).configureEach {
+        options.compilerArgs << '-parameters'
+        options.encoding = 'UTF-8'
+    }
+
+    // Only the executable Spring Boot jar is needed (it is what the Docker images run).
+    tasks.named('jar') { enabled = false }
+
+    tasks.withType(Test).configureEach {
+        useJUnitPlatform()
+    }
+}

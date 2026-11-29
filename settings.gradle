@@ -1,0 +1,3 @@
+rootProject.name = 'ungoliant-crawler'
+
+include 'ungoliant-hunter', 'ungoliant-digester', 'ungoliant-sentinel'

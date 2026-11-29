@@ -1,0 +1,2 @@
+// Alerter: turns failure messages into emails for a human (logged, not sent).
+// All dependencies come from the root build.gradle.

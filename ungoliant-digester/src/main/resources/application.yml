@@ -1,0 +1,20 @@
+spring:
+  application:
+    name: ungoliant-digester
+  main:
+    web-application-type: none
+
+aws:
+  region: us-east-1
+  endpoint: ${AWS_ENDPOINT:http://localhost:4566}
+  bucket: ungoliant-crawler
+
+digester:
+  # Pages processed at once, one per worker
+  max-concurrent-pages: 10
+  queues:
+    pages:
+      name: pages
+      wait-seconds: 20
+    page-links: page-links
+    failed-parses: failed-parses

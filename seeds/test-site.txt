@@ -1,0 +1,4 @@
+# Seed for the local test site (no internet needed); used by default by `docker compose up`.
+http://site-a.test/
+# Deliberate failure: a host that does not resolve.
+http://unknown-host.test/

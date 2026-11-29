@@ -1,0 +1,28 @@
+package org.carlos.ungoliant.digester;
+
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.timeout;
+import static org.mockito.Mockito.verify;
+
+import java.util.function.Consumer;
+import org.carlos.ungoliant.digester.support.StubSqsConfig;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.context.annotation.Import;
+import software.amazon.awssdk.services.sqs.SqsClient;
+
+/** Checks the wiring of the service, against a stand-in for SQS. */
+@SpringBootTest
+@Import(StubSqsConfig.class)
+class DigesterApplicationTests {
+
+    @Autowired
+    SqsClient sqs;
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void pollsForPagesOnceStarted() {
+        verify(sqs, timeout(5_000).atLeastOnce()).receiveMessage(any(Consumer.class));
+    }
+}

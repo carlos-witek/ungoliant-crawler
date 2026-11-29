@@ -1,0 +1,65 @@
+# Fixed project name, so container and network names don't depend on the checkout folder's name.
+name: ungoliant-crawler
+
+services:
+  localstack:
+    image: localstack/localstack:4.14.0
+    ports:
+      - "4566:4566"
+    environment:
+      SERVICES: sqs,s3
+    volumes:
+      - ./localstack/init-aws.sh:/etc/localstack/init/ready.d/init-aws.sh
+    healthcheck:
+      # "Ready." is only logged after the init script has created the bucket and queues.
+      test: ["CMD-SHELL", "curl -sf http://localhost:4566/_localstack/init/ready | grep -q '\"completed\": true'"]
+      interval: 3s
+      retries: 30
+
+  ungoliant-hunter:
+    build: { context: ., args: { SERVICE: ungoliant-hunter } }
+    image: ungoliant-crawler/ungoliant-hunter
+    environment:
+      AWS_ENDPOINT: http://localstack:4566
+    depends_on:
+      localstack: { condition: service_healthy }
+
+  # One-off: the ungoliant-hunter jar in seed mode posts a seed file to the page-links queue, then exits.
+  # By default it seeds the local test site; for the real web run:
+  #   docker compose run --rm ungoliant-hunter-seed seed /seeds/real-web.txt
+  ungoliant-hunter-seed:
+    image: ungoliant-crawler/ungoliant-hunter
+    command: ["seed", "/seeds/test-site.txt"]
+    environment:
+      AWS_ENDPOINT: http://localstack:4566
+    volumes:
+      - ./seeds:/seeds:ro
+    restart: "no"
+    depends_on:
+      ungoliant-hunter: { condition: service_started }
+      test-site: { condition: service_started }
+
+  # A small, predictable website (two hosts) for end-to-end runs without the internet. See test-site/.
+  test-site:
+    image: nginx:1.30.8-alpine
+    volumes:
+      - ./test-site/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./test-site/site-a:/usr/share/nginx/html/site-a:ro
+      - ./test-site/site-b:/usr/share/nginx/html/site-b:ro
+    networks:
+      default:
+        aliases: [site-a.test, site-b.test]
+
+  ungoliant-digester:
+    build: { context: ., args: { SERVICE: ungoliant-digester } }
+    environment:
+      AWS_ENDPOINT: http://localstack:4566
+    depends_on:
+      localstack: { condition: service_healthy }
+
+  ungoliant-sentinel:
+    build: { context: ., args: { SERVICE: ungoliant-sentinel } }
+    environment:
+      AWS_ENDPOINT: http://localstack:4566
+    depends_on:
+      localstack: { condition: service_healthy }

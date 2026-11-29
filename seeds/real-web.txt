@@ -1,0 +1,7 @@
+# Real-web seed URLs for a live demo (needs internet). One per line; blank lines and comments ignored.
+# Run with: docker compose run --rm ungoliant-hunter-seed seed /seeds/real-web.txt
+https://en.wikipedia.org/wiki/Spider
+https://example.com
+# Deliberate failures, to show error isolation:
+https://httpbin.org/status/404
+https://this-host-does-not-exist.invalid/

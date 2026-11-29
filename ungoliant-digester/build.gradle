@@ -1,0 +1,4 @@
+// Consumer: reads markup from S3, extracts hyperlinks and sends them back to ungoliant-hunter.
+dependencies {
+    implementation 'org.jsoup:jsoup:1.24.1'
+}

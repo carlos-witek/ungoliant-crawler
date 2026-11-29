@@ -1,0 +1,27 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Site A</title></head>
+<body>
+<h1>Site A</h1>
+<ul>
+  <!-- Pages that exist -->
+  <li><a href="/about.html">About (absolute path)</a></li>
+  <li><a href="deep/one.html">Deep chain (relative path)</a></li>
+  <li><a href="/broken.html">Page with broken markup</a></li>
+  <li><a href="http://site-b.test/">Site B (another domain)</a></li>
+  <!-- Duplicates and fragments of the above: extracted once -->
+  <li><a href="/about.html#team">About, with a fragment</a></li>
+  <li><a href="http://site-a.test/about.html">About, fully qualified</a></li>
+  <!-- Not HTML: ungoliant-hunter discards the body unread and skips it -->
+  <li><a href="/files/report.pdf">PDF report</a></li>
+  <!-- Deliberate failures -->
+  <li><a href="/missing.html">Missing page (404)</a></li>
+  <li><a href="/server-error.html">Broken page (500)</a></li>
+  <!-- Ignored by link extraction -->
+  <li><a href="mailto:frodo@site-a.test">Email</a></li>
+  <li><a href="javascript:void(0)">Script</a></li>
+  <li><a href="#top">Same-page anchor</a></li>
+  <li><a name="no-href">Anchor without href</a></li>
+</ul>
+</body>
+</html>
