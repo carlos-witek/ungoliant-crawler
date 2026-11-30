@@ -1,21 +1,39 @@
 package org.carlos.ungoliant.hunter.services.pagelinks.crawl;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.carlos.ungoliant.hunter.aws.CrawlStateDDB;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 class HostThrottleTest {
 
+    private static final Duration INTERVAL = Duration.ofMillis(500);
+
+    private final CrawlStateDDB state = mock(CrawlStateDDB.class);
+
+    @BeforeEach
+    void everyStartIsFree() {
+        when(state.reserveStart(any(), any())).thenReturn(Duration.ZERO);
+    }
+
     @Test
     void limitsConcurrentCallsPerHost() throws Exception {
-        final var throttle = new HostThrottle(2, Duration.ZERO);
+        final var throttle = new HostThrottle(2, INTERVAL, state);
         final var inFlight = new AtomicInteger();
         final var maxSeen = new AtomicInteger();
 
@@ -30,30 +48,48 @@ class HostThrottleTest {
     }
 
     @Test
-    void spacesRequestStartsToTheSameHost() throws Exception {
-        final var throttle = new HostThrottle(10, Duration.ofMillis(100));
-        final List<Long> starts = new ArrayList<>();
+    void waitsForTheStartReservedAcrossInstances() throws Exception {
+        when(state.reserveStart("example.com", INTERVAL)).thenReturn(Duration.ofMillis(200));
+        final var throttle = new HostThrottle(2, INTERVAL, state);
+        final long started = System.nanoTime();
 
-        runConcurrently(3, () -> throttle.call("example.com", () -> {
-            synchronized (starts) {
-                starts.add(System.nanoTime());
-            }
-            return null;
-        }));
+        throttle.call("example.com", () -> null);
 
-        starts.sort(null);
-        assertThat(Duration.ofNanos(starts.get(2) - starts.get(0))).isGreaterThanOrEqualTo(Duration.ofMillis(190));
+        assertThat(Duration.ofNanos(System.nanoTime() - started)).isGreaterThanOrEqualTo(Duration.ofMillis(190));
+        verify(state).reserveStart("example.com", INTERVAL);
     }
 
     @Test
-    void differentHostsDoNotWaitForEachOther() throws Exception {
-        final var throttle = new HostThrottle(1, Duration.ofSeconds(5));
-        final long started = System.nanoTime();
+    void aBusyHostDoesNotBlockAnother() throws Exception {
+        final var throttle = new HostThrottle(1, INTERVAL, state);
+        final var busy = new CountDownLatch(1);
+        final var release = new CountDownLatch(1);
 
-        throttle.call("a.example", () -> null);
-        throttle.call("b.example", () -> null);
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            final Future<?> first = executor.submit(() -> throttle.call("a.example", () -> {
+                busy.countDown();
+                return release.await(5, TimeUnit.SECONDS);
+            }));
+            assertThat(busy.await(5, TimeUnit.SECONDS)).isTrue();
 
-        assertThat(Duration.ofNanos(System.nanoTime() - started)).isLessThan(Duration.ofSeconds(1));
+            assertThat(throttle.call("b.example", () -> "done")).isEqualTo("done");
+
+            release.countDown();
+            first.get();
+        }
+    }
+
+    @Test
+    void freesTheSlotWhenNoStartCanBeReserved() throws Exception {
+        when(state.reserveStart(any(), any()))
+            .thenThrow(new CrawlStateDDB.UnavailableException("down"))
+            .thenReturn(Duration.ZERO);
+        final var throttle = new HostThrottle(1, INTERVAL, state);
+
+        assertThatThrownBy(() -> throttle.call("example.com", () -> null))
+            .isInstanceOf(CrawlStateDDB.UnavailableException.class);
+
+        assertThat(throttle.call("example.com", () -> "done")).isEqualTo("done");
     }
 
     private static void runConcurrently(final int tasks, final Callable<?> task) throws Exception {

@@ -1,10 +1,9 @@
 package org.carlos.ungoliant.hunter.services.pagelinks.crawl;
 
 import java.net.URI;
-import java.util.HashSet;
-import java.util.Set;
 import lombok.RequiredArgsConstructor;
 import org.carlos.ungoliant.hunter.HunterApplication;
+import org.carlos.ungoliant.hunter.aws.CrawlStateDDB;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Component;
@@ -12,8 +11,9 @@ import org.springframework.stereotype.Component;
 /**
  * Decides whether a URL may be fetched, enforcing the crawl limits: no URL
  * twice, a maximum depth, a maximum number of pages and (optionally) staying on
- * the seeds' hosts. Seeds (depth 0) define the allowed hosts. The visited set
- * lives in memory, so it is reset when ungoliant-hunter restarts.
+ * the seeds' hosts. Seeds (depth 0) define the allowed hosts. What has been
+ * visited is kept in {@link CrawlStateDDB}, so the limits hold across all
+ * instances and restarts.
  */
 @RequiredArgsConstructor
 @Component
@@ -34,26 +34,26 @@ public class CrawlPolicy {
     private final int maxPages;
     @Value("${hunter.same-domain-only}")
     private final boolean sameDomainOnly;
-    private final Set<URI> visited = new HashSet<>();
-    private final Set<String> seedHosts = new HashSet<>();
+    private final CrawlStateDDB state;
 
-    public synchronized Decision admit(final URI url, final int depth) {
+    /**
+     * @param claimant identifies the message asking, so that the same message,
+     *                 delivered again, is accepted again
+     */
+    public Decision admit(final URI url, final int depth, final String claimant) {
         if (depth == 0) {
-            seedHosts.add(url.getHost());
+            state.addSeedHost(url.getHost());
         }
         if (depth > maxDepth) {
             return Decision.TOO_DEEP;
         }
-        if (sameDomainOnly && !seedHosts.contains(url.getHost())) {
+        if (sameDomainOnly && !state.isSeedHost(url.getHost())) {
             return Decision.OFF_DOMAIN;
         }
-        if (visited.contains(url)) {
-            return Decision.ALREADY_SEEN;
-        }
-        if (visited.size() >= maxPages) {
-            return Decision.PAGE_LIMIT_REACHED;
-        }
-        visited.add(url);
-        return Decision.ACCEPTED;
+        return switch (state.claim(url, claimant, maxPages)) {
+            case CLAIMED -> Decision.ACCEPTED;
+            case ALREADY_SEEN -> Decision.ALREADY_SEEN;
+            case PAGE_LIMIT_REACHED -> Decision.PAGE_LIMIT_REACHED;
+        };
     }
 }

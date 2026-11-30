@@ -1,6 +1,6 @@
 package org.carlos.ungoliant.hunter.services.pagelinks;
 
-import java.util.function.Consumer;
+import java.util.function.BiConsumer;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -20,16 +20,16 @@ import org.springframework.stereotype.Component;
 @RequiredArgsConstructor
 @Component
 @Profile("!" + HunterApplication.SEED_PROFILE)
-public class PageLinkHandler implements Consumer<PageLink> {
+public class PageLinkHandler implements BiConsumer<PageLink, String> {
 
     private final Crawler crawler;
 
     @Override
-    public void accept(final PageLink pageLink) {
+    public void accept(final PageLink pageLink, final String messageId) {
         UrlNormalizer
             .normalize(pageLink.url())
             .ifPresentOrElse(
-                url -> crawler.crawl(url, pageLink.depth() + 1),
+                url -> crawler.crawl(url, pageLink.depth() + 1, messageId),
                 () -> log.debug("Ignoring unusable link {}", pageLink.url())
             );
     }
