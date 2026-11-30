@@ -6,6 +6,7 @@ import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.awscore.client.builder.AwsClientBuilder;
 import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.sqs.SqsClient;
 
@@ -21,6 +22,11 @@ class AwsConfig {
     S3Client s3Client(final AwsProperties aws) {
         // Path-style addressing (http://host/bucket/key) is what LocalStack expects.
         return configure(S3Client.builder().forcePathStyle(true), aws).build();
+    }
+
+    @Bean(destroyMethod = "close")
+    DynamoDbClient dynamoDbClient(final AwsProperties aws) {
+        return configure(DynamoDbClient.builder(), aws).build();
     }
 
     private static <B extends AwsClientBuilder<B, ?>> B configure(final B builder, final AwsProperties aws) {

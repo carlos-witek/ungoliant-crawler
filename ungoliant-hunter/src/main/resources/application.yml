@@ -21,6 +21,9 @@ hunter:
   connect-timeout: 5s
   request-timeout: 15s
   user-agent: ungoliant-crawler/0.1 (ungoliant-hunter)
+  # DynamoDB table holding the crawl state all instances share (D20)
+  crawl-state:
+    table: crawl-state
   queues:
     pages: pages
     page-links:

@@ -18,22 +18,22 @@ class PageLinkHandlerTest {
 
     @Test
     void crawlsTheLinkOneLevelDeeperThanItsSource() {
-        handler.accept(new PageLink("https://b.example/2#frag", 0));
+        handler.accept(new PageLink("https://b.example/2#frag", 0), "m1");
 
-        verify(crawler).crawl(URI.create("https://b.example/2"), 1);
+        verify(crawler).crawl(URI.create("https://b.example/2"), 1, "m1");
     }
 
     @Test
     void seedsAreFetchedAtDepthZero() {
-        handler.accept(PageLink.seed("https://a.example/"));
+        handler.accept(PageLink.seed("https://a.example/"), "m1");
 
-        verify(crawler).crawl(URI.create("https://a.example/"), 0);
+        verify(crawler).crawl(URI.create("https://a.example/"), 0, "m1");
     }
 
     @Test
     void ignoresAnUnusableLink() {
-        handler.accept(new PageLink("mailto:someone@a.example", 0));
+        handler.accept(new PageLink("mailto:someone@a.example", 0), "m1");
 
-        verify(crawler, never()).crawl(any(), anyInt());
+        verify(crawler, never()).crawl(any(), anyInt(), any());
     }
 }

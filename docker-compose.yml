@@ -7,11 +7,11 @@ services:
     ports:
       - "4566:4566"
     environment:
-      SERVICES: sqs,s3
+      SERVICES: sqs,s3,dynamodb
     volumes:
       - ./localstack/init-aws.sh:/etc/localstack/init/ready.d/init-aws.sh
     healthcheck:
-      # "Ready." is only logged after the init script has created the bucket and queues.
+      # "Ready." is only logged after the init script has created the bucket, queues and table.
       test: ["CMD-SHELL", "curl -sf http://localhost:4566/_localstack/init/ready | grep -q '\"completed\": true'"]
       interval: 3s
       retries: 30

@@ -7,6 +7,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Consumer;
@@ -14,6 +15,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import software.amazon.awssdk.core.exception.AbortedException;
 import software.amazon.awssdk.services.sqs.SqsClient;
 import software.amazon.awssdk.services.sqs.model.DeleteMessageRequest;
 import software.amazon.awssdk.services.sqs.model.GetQueueUrlResponse;
@@ -61,7 +63,7 @@ class PageLinkQueueTest {
     void waitsForOneMessageAtATime() {
         receives();
 
-        queue.consume(handled::add);
+        queue.consume((link, id) -> handled.add(link));
 
         final ArgumentCaptor<Consumer<ReceiveMessageRequest.Builder>> captor = captor();
         verify(sqs).receiveMessage(captor.capture());
@@ -76,7 +78,7 @@ class PageLinkQueueTest {
     void handlesTheLinkAndThenDeletesTheMessage() {
         receives(message(BODY));
 
-        queue.consume(handled::add);
+        queue.consume((link, id) -> handled.add(link));
 
         assertThat(handled).containsExactly(LINK);
         assertThat(deletedReceiptHandle()).isEqualTo("r1");
@@ -86,7 +88,7 @@ class PageLinkQueueTest {
     void deletesTheMessageEvenWhenTheHandlerFails() {
         receives(message(BODY));
 
-        queue.consume(link -> {
+        queue.consume((link, id) -> {
             throw new IllegalStateException("boom");
         });
 
@@ -97,7 +99,7 @@ class PageLinkQueueTest {
     void deletesAMessageThatCannotBeRead() {
         receives(message("not json"));
 
-        queue.consume(handled::add);
+        queue.consume((link, id) -> handled.add(link));
 
         assertThat(handled).isEmpty();
         assertThat(deletedReceiptHandle()).isEqualTo("r1");
@@ -110,10 +112,47 @@ class PageLinkQueueTest {
 
         // The crawler keeps the worker interrupted when a fetch is abandoned at
         // shutdown.
-        queue.consume(link -> Thread.currentThread().interrupt());
+        queue.consume((link, id) -> Thread.currentThread().interrupt());
 
         verify(sqs, never()).deleteMessage(any(Consumer.class));
         verify(sqs, never()).deleteMessage(any(DeleteMessageRequest.class));
+        assertThat(Thread.currentThread().isInterrupted()).isTrue();
+    }
+
+    @Test
+    void passesTheMessageIdToTheHandler() {
+        receives(message(BODY));
+        final List<String> ids = new ArrayList<>();
+
+        queue.consume((link, id) -> ids.add(id));
+
+        assertThat(ids).containsExactly("m1");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void keepsTheMessageAndPausesWhenTheCrawlStateIsUnavailable() {
+        receives(message(BODY));
+        final long started = System.nanoTime();
+
+        queue.consume((link, id) -> {
+            throw new CrawlStateDDB.UnavailableException("down");
+        });
+
+        verify(sqs, never()).deleteMessage(any(Consumer.class));
+        assertThat(Duration.ofNanos(System.nanoTime() - started)).isGreaterThanOrEqualTo(Duration.ofMillis(1900));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void keepsTheMessageWhenAnAwsCallIsInterrupted() {
+        receives(message(BODY));
+
+        queue.consume((link, id) -> {
+            throw AbortedException.builder().build();
+        });
+
+        verify(sqs, never()).deleteMessage(any(Consumer.class));
         assertThat(Thread.currentThread().isInterrupted()).isTrue();
     }
 
@@ -122,7 +161,7 @@ class PageLinkQueueTest {
     void doesNothingWhenTheQueueIsEmpty() {
         receives();
 
-        queue.consume(handled::add);
+        queue.consume((link, id) -> handled.add(link));
 
         assertThat(handled).isEmpty();
         verify(sqs, never()).deleteMessage(any(Consumer.class));

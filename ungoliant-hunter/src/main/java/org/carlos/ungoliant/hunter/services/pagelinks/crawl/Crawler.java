@@ -9,6 +9,7 @@ import java.util.HexFormat;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.carlos.ungoliant.hunter.HunterApplication;
+import org.carlos.ungoliant.hunter.aws.CrawlStateDDB;
 import org.carlos.ungoliant.hunter.aws.Page;
 import org.carlos.ungoliant.hunter.aws.PageQueue;
 import org.carlos.ungoliant.hunter.aws.PageStore;
@@ -43,9 +44,14 @@ public class Crawler {
      * Fetches {@code url} now, on the calling thread, if the crawl limits allow it;
      * returns once the page has been published, skipped or reported as failed.
      * Returns the policy's decision.
+     *
+     * @param claimant identifies the message that asked for this URL
+     * @throws CrawlStateDDB.UnavailableException the shared crawl state cannot be
+     *                                            used, so nothing was reported and
+     *                                            the URL should be tried again
      */
-    public CrawlPolicy.Decision crawl(final URI url, final int depth) {
-        final CrawlPolicy.Decision decision = policy.admit(url, depth);
+    public CrawlPolicy.Decision crawl(final URI url, final int depth, final String claimant) {
+        final CrawlPolicy.Decision decision = policy.admit(url, depth, claimant);
         if (decision == CrawlPolicy.Decision.ACCEPTED) {
             fetch(url, depth);
         } else {
@@ -71,6 +77,8 @@ public class Crawler {
             // reported as a failure.
             log.warn("Fetch of {} abandoned: ungoliant-hunter is shutting down", url);
             Thread.currentThread().interrupt();
+        } catch (final CrawlStateDDB.UnavailableException e) {
+            throw e; // not this URL's fault
         } catch (final Exception e) {
             failures.report(url.toString(), e);
         }

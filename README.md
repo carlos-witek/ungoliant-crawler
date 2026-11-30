@@ -16,7 +16,7 @@ S3 (emulated locally by LocalStack).
 - **Run it** (Java 21 and Docker): `./gradlew clean bootJar && docker compose up --build`, then
   `docker compose logs ungoliant-digester` to see each page's links. It crawls a local test site with a
   [known expected result](#expected-result), so no internet is needed.
-- **Test it:** `./gradlew build` runs the format check and 97 unit tests.
+- **Test it:** `./gradlew build` runs the format check and 116 unit tests.
 - **Understand it:** [Requirements](#requirements) maps each requirement to the code;
   [Design decisions](#design-decisions) explains the choices.
 
@@ -63,6 +63,8 @@ Three Spring Boot services share nothing but queues and a bucket. Each runs on i
 
 ### Services
 
+Any number of ungoliant-hunter instances can run side by side: they share their crawl state in DynamoDB (D20).
+
 | Service | Role |
 |---|---|
 | `ungoliant-hunter` | **Producer.** A long-running service whose workers take links from `page-links` one at a time, fetch the pages concurrently, store the markup in S3 and post a small message to SQS. The same jar has a command-line **seed mode** (`java -jar ungoliant-hunter.jar seed <url-file>`) that posts a file's URLs to `page-links` and exits. |
@@ -74,10 +76,11 @@ Three Spring Boot services share nothing but queues and a bucket. Each runs on i
 1. **Seeding.** `ungoliant-hunter seed urls.txt` reads the file and posts one `PageLink` message per URL to
    `page-links`, then exits.
 2. **Admission.** A free ungoliant-hunter worker receives one message and offers its link to the crawl policy (D6):
-   already fetched, too deep, over the page cap or (optionally) off-domain links are dropped here. The message stays on
-   the queue, hidden from other consumers, while the worker works on it (D19).
-3. **Fetching.** The worker waits for a per-host slot and spacing (D12), then fetches the page. Non-HTML responses are
-   skipped.
+   already fetched, too deep, over the page cap or (optionally) off-domain links are dropped here. An accepted URL is
+   claimed in DynamoDB, so no other worker or instance fetches it (D20). The message stays on the queue, hidden from
+   other consumers, while the worker works on it (D19).
+3. **Fetching.** The worker waits for a per-host slot and for the host's next start time, shared by all instances
+   (D12), then fetches the page. Non-HTML responses are skipped.
 4. **Hand-over.** The HTML goes to S3 under `pages/<sha256(url)>.html`; a `Page` message with the URL, depth, S3 key,
    HTTP status and content type goes to `pages` (claim check, D2).
 5. **Parsing.** A free ungoliant-digester worker receives the message, reads the HTML from S3, extracts the links with
@@ -105,20 +108,29 @@ Three Spring Boot services share nothing but queues and a bucket. Each runs on i
 | `pages/<sha256(url)>.html` | ungoliant-hunter | ungoliant-digester |
 | `errors/<service>/<sha256(url)>-<millis>.txt` | ungoliant-hunter, ungoliant-digester | ungoliant-sentinel |
 
+| DynamoDB table | Used by | Items |
+|---|---|---|
+| `crawl-state` | ungoliant-hunter | One per claimed URL (with the message that claimed it), seed host and throttled host, and one counting the pages |
+
 Each service owns its copy of these message classes; the JSON is the contract between them (D13).
 
 ### Concurrency and isolation
 
 - **Between services:** ungoliant-hunter, ungoliant-digester and ungoliant-sentinel are separate processes connected
   only by queues, so producer and consumer run concurrently by construction.
-- **Inside ungoliant-hunter and ungoliant-digester:** a fixed number of workers (10 in each), repeating tasks on a
-  dedicated scheduler, each take one message from their queue, handle it and only then delete it; the next run starts
-  100 ms later. So the backlog stays in SQS and the worker count caps the pages being fetched or parsed at once (D19).
-  ungoliant-hunter applies per-host limits (2 at once, 500 ms apart) on top (D12).
+- **Scaling out:** every service can run as several instances, which take messages from the same queues. The digester
+  and the sentinel keep no state between messages; the hunters share their crawl state in DynamoDB, so the crawl limits
+  apply to all of them together (D20). See [Running more than one instance](#running-more-than-one-instance).
+- **Inside ungoliant-hunter and ungoliant-digester:** a fixed number of workers (10 in each instance), repeating tasks
+  on a dedicated scheduler, each take one message from their queue, handle it and only then delete it; the next run
+  starts 100 ms later. So the backlog stays in SQS and the worker count caps the pages each instance fetches or parses
+  at once (D19). ungoliant-hunter applies per-host limits on top (D12): request starts 500 ms apart across all
+  instances, and 2 at once in each.
 - **Inside ungoliant-sentinel:** each failure queue has a listener thread that long-polls SQS and handles messages one
   by one.
 - **Between messages:** each message is handled in isolation. A failure affects that message alone, and the message is
-  deleted so it cannot block the queue; only work interrupted by a shutdown stays queued (D14).
+  deleted so it cannot block the queue. It stays queued only if a shutdown interrupts the work, or if ungoliant-hunter
+  cannot use its crawl state (D14).
 - **Idle:** when a queue is empty its consumer simply waits; services never exit on their own (D4).
 
 ## How to run
@@ -140,7 +152,7 @@ docker compose up --build    # LocalStack, the test site, ungoliant-hunter, ungo
 
 | Container | What it does |
 |---|---|
-| `localstack` | SQS and S3. An init script ([`localstack/init-aws.sh`](localstack/init-aws.sh)) creates the bucket and the four queues; the services wait until it has finished. |
+| `localstack` | SQS, S3 and DynamoDB. An init script ([`localstack/init-aws.sh`](localstack/init-aws.sh)) creates the bucket, the four queues and the `crawl-state` table; the services wait until it has finished. |
 | `test-site` | The nginx [test site](#the-test-site) under `site-a.test` and `site-b.test`. |
 | `ungoliant-hunter`, `ungoliant-digester`, `ungoliant-sentinel` | The three services. |
 | `ungoliant-hunter-seed` | One-off: ungoliant-hunter in seed mode, posting [`seeds/test-site.txt`](seeds/test-site.txt), then it exits. |
@@ -158,6 +170,17 @@ Stop and remove everything (including LocalStack's data):
 ```bash
 docker compose down -v
 ```
+
+### Running more than one instance
+
+```bash
+docker compose up --build --scale ungoliant-hunter=2 --scale ungoliant-digester=2
+```
+
+The crawl limits (D6) apply to all the hunters together.
+
+The crawl state lasts as long as the stack. Restarting a hunter does not reset it, so a URL already fetched is not
+fetched again and the page cap stays used. `docker compose down -v` clears it.
 
 ### Crawling the real web
 
@@ -201,6 +224,7 @@ when running a jar):
 | Gap between requests to one host | `HUNTER_MIN_INTERVAL_PER_HOST` | `500ms` |
 | HTTP request timeout | `HUNTER_REQUEST_TIMEOUT` | `15s` |
 | Long-poll wait on `page-links`, in seconds | `HUNTER_QUEUES_PAGE_LINKS_WAIT_SECONDS` | `20` |
+| DynamoDB table for the crawl state | `HUNTER_CRAWL_STATE_TABLE` | `crawl-state` |
 | Workers, i.e. pages parsed at once | `DIGESTER_MAX_CONCURRENT_PAGES` | `10` |
 | Long-poll wait on `pages`, in seconds | `DIGESTER_QUEUES_PAGES_WAIT_SECONDS` | `20` |
 | Alert email recipient | `SENTINEL_RECIPIENT` | `ops@ungoliant-crawler.example` |
@@ -223,6 +247,8 @@ Gradle files, and whitespace rules for the rest. `./gradlew build` fails on unfo
 |---|---|
 | LocalStack exits with "License activation failed" | A newer LocalStack image needs an auth token. Keep the pinned `4.14.0` (D8). |
 | A service fails at startup with `QueueDoesNotExistException` | It started before LocalStack created the queues, or a queue name is misspelt. Under Compose the services wait for LocalStack; outside it, start LocalStack first. |
+| ungoliant-hunter logs "Crawl state unavailable" | DynamoDB cannot be reached or the `crawl-state` table is missing. The links stay queued and are retried (D14). |
+| A re-seeded URL is not fetched again | The crawl state still holds it. `docker compose down -v` clears it. |
 | Code changes don't show up in Docker | The images copy the jars from `*/build/libs`; run `./gradlew bootJar` before `docker compose up --build`. |
 | `port is already allocated` for 4566 | Another LocalStack is running; stop it or free the port. |
 
@@ -234,7 +260,7 @@ Gradle files, and whitespace rules for the rest. `./gradlew build` fails on unfo
 | Framework | Spring Boot 4.1.1, Jackson 3 for JSON |
 | Boilerplate | Lombok 1.18.46 (`@Slf4j`), compile time only |
 | Build | Gradle 9.6.1 (Groovy DSL, wrapper included), multi-project |
-| AWS | AWS SDK for Java v2 (2.59.10): SQS and S3 |
+| AWS | AWS SDK for Java v2 (2.59.10): SQS, S3 and DynamoDB |
 | HTML parsing | jsoup 1.24.1 |
 | HTTP fetching | The JDK's `java.net.http.HttpClient` |
 | Local AWS | LocalStack 4.14.0 (pinned, D8) |
@@ -245,14 +271,14 @@ Gradle files, and whitespace rules for the rest. `./gradlew build` fails on unfo
 
 ## Testing
 
-### Unit tests: 97, run by `./gradlew test` with no Docker
+### Unit tests: 116, run by `./gradlew test` with no Docker
 
-Fetching is tested against a small HTTP server started inside the test (`TestHttpServer`); S3 and SQS are replaced
-by Mockito mocks, either of the store and queue classes or of the AWS SDK clients.
+Fetching is tested against a small HTTP server started inside the test (`TestHttpServer`); S3, SQS and DynamoDB are
+replaced by Mockito mocks, either of the store and queue classes or of the AWS SDK clients.
 
 | Service | Tests | What they cover |
 |---|---|---|
-| ungoliant-hunter | 61 | URL normalisation (case, fragments, non-ASCII, illegal characters, IDN hosts, rejected schemes); seed file parsing (including a BOM); the seed command (one message per URL at seed depth, in order, exit codes); the `page-links` queue (JSON sent, one message per long poll, deleted after success, failure or when unreadable, kept when the worker is interrupted); the listener (one repeating task per worker) and its scheduler (one named thread per concurrent fetch); the handler (one level deeper, seeds at depth 0, unusable links ignored); crawl limits (no URL twice, depth, page cap, same-domain); per-host throttle (concurrency, spacing, independence of hosts); the fetcher (HTML, non-HTML skipped, 404, timeout, refused connection); the crawler (S3 + queue hand-over, one failure not affecting others, error dumps, storage outage). |
+| ungoliant-hunter | 80 | URL normalisation (case, fragments, non-ASCII, illegal characters, IDN hosts, rejected schemes); seed file parsing (including a BOM); the seed command (one message per URL at seed depth, in order, exit codes); the `page-links` queue (JSON sent, one message per long poll, deleted after success, failure or when unreadable, kept when the worker is interrupted or the crawl state is unavailable); the crawl state (claiming a URL and counting it in one transaction, the same message claiming again, the page limit, collisions and retries, outages, interrupts, shared spacing); the listener (one repeating task per worker) and its scheduler (one named thread per concurrent fetch); the handler (one level deeper, seeds at depth 0, unusable links ignored); crawl limits (no URL twice, depth, page cap, same-domain); per-host throttle (concurrency, waiting for the reserved start, independence of hosts); the fetcher (HTML, non-HTML skipped, 404, timeout, refused connection); the crawler (S3 + queue hand-over, one failure not affecting others, error dumps, storage outage, crawl state outage). |
 | ungoliant-digester | 31 | Link extraction (relative and absolute links, `<base href>`, fragments and duplicates, ignored schemes, illegal characters and IDN hosts, broken markup, charset from the header or the page); the page handler (one message per link, missing markup, unsent links reported, an unreadable message reported and the next page still working, a page abandoned at shutdown not reported); the `pages` queue (one message per long poll; deleted after success, a failure, an `Error` or when unreadable; kept when the worker is interrupted); the `page-links` queue (batches of 10 with the host as group id, a failed batch not stopping the others, sending stopped by a shutdown); the listener (one repeating task per worker) and its scheduler (one named thread per concurrent page). |
 | ungoliant-sentinel | 5 | The alert email (with the dump, dump missing, no dump stored); app wiring; `@Async` on the virtual-thread executor. |
 
@@ -266,11 +292,25 @@ queue listeners off.
 [expected result](#expected-result) is known exactly: 5 pages fetched and parsed, 1 skipped, 3 failures, 3 emails.
 This is currently checked by hand from the logs.
 
+### End-to-end: two hunters
+
+Checked by hand with `--scale ungoliant-hunter=2`:
+
+| Check | Result |
+|---|---|
+| Test site, default limits | The [expected result](#expected-result); no URL fetched twice |
+| Page cap of 4 | 4 pages claimed and fetched in total |
+| Same domain only, with the second hunter never receiving a seed | It followed links on the seed's host and none to the other host |
+| 20 URLs on one host, seeded twice | Each fetched once, by both hunters, over 9.3 s: about 0.5 s apart |
+| Both hunters killed while fetching 3 URLs | All 3 were delivered again and finished |
+| `crawl-state` table removed, then recreated | The link stayed queued and was fetched afterwards |
+
 ### Not covered yet
 
 - Several classes that talk to AWS (the S3 stores, the queue classes that only send failure reports and pages, and
   ungoliant-sentinel's polling loop) have no automated tests; they are only exercised by the end-to-end run. A
   Testcontainers test against LocalStack would cover them and automate the end-to-end check.
+- The conditions on the DynamoDB writes are only exercised against LocalStack, in the runs by hand.
 - The throttle tests measure real time, with some margin; on a very slow machine they could fail occasionally.
 - Shutdown behaviour (see [Known issues](#known-issues)).
 
@@ -284,9 +324,9 @@ What the system has to do, and how it does it.
 | R2 | Download the HTML of each page and pass it on through a message queue. | ungoliant-hunter fetches each page, stores the HTML in S3 and puts a pointer to it on the `pages` queue (D2). |
 | R3 | A separate component takes pages from the queue, finds the hyperlinks on each, and reports them against the page they came from. | ungoliant-digester reads each page from S3, extracts the `a[href]` links with jsoup and logs them against the source URL. |
 | R4 | The extracting component keeps working for as long as there are pages queued or still being downloaded. | ungoliant-digester is a long-running service; when the queue is empty its workers wait for more (D4). |
-| R5 | Downloading pages and link extraction run in parallel. | ungoliant-hunter and ungoliant-digester are separate processes connected by queues. ungoliant-hunter's 10 workers fetch in parallel, within per-host limits, and ungoliant-digester's 10 workers parse in parallel (D12, D19). |
-| R6 | Errors in downloading pages or in link extraction do not stop further processing. | Every fetch and every message is handled on its own; a failed fetch or parse is dumped to S3 and reported on a failure queue for that page only (D3, D14). A message that ungoliant-hunter or ungoliant-sentinel cannot read is logged and dropped. |
-| R7 | The code has unit tests. | 97 tests across the three services; see [Testing](#testing). |
+| R5 | Downloading pages and link extraction run in parallel. | ungoliant-hunter and ungoliant-digester are separate processes connected by queues. ungoliant-hunter's 10 workers fetch in parallel, within per-host limits, and ungoliant-digester's 10 workers parse in parallel (D12, D19). Both can run as several instances (D20). |
+| R6 | Errors in downloading pages or in link extraction do not stop further processing. | Every fetch and every message is handled on its own; a failed fetch or parse is dumped to S3 and reported on a failure queue for that page only (D3, D14). A message that ungoliant-hunter or ungoliant-sentinel cannot read is logged and dropped. While the crawl state is unavailable, links wait on the queue (D14). |
+| R7 | The code has unit tests. | 116 tests across the three services; see [Testing](#testing). |
 
 ## Other enhancements
 
@@ -336,14 +376,15 @@ follows robots.txt by default, so it is the first enhancement to add. The plan:
 | D9 | **The queues are unbounded: old entries are never trimmed.** | SQS has no size-based eviction, and trimming in code would need a rule for which entries to drop, when, and how to report the loss. The crawl limits (D6) already bound how much work enters the system. |
 | D10 | **AWS SDK v2 is used directly** rather than Spring Cloud AWS. | Avoids a compatibility question with Spring Boot 4 and keeps receive/delete handling explicit. |
 | D11 | **ungoliant-sentinel is built, but only logs the email.** The `EmailSender` class writes the email to the log; real delivery (SMTP, SES) would replace the body of its `send` method. | Shows the full failure path end to end without configuring a mail server. There is no interface: it would have a single implementation (see [Code structure](#code-structure)). |
-| D12 | **Per-host politeness limits in ungoliant-hunter:** at most N concurrent requests to one host (default 2) and a minimum interval between request starts to the same host (default 500 ms). The overall cap is the number of workers (D19). | A crawler should not hammer a single site. Defaults reviewed with OQ1. |
+| D12 | **Per-host politeness limits in ungoliant-hunter:** a minimum interval between request starts to the same host (default 500 ms) across all instances, and at most N concurrent requests to one host in each instance (default 2). The workers cap the total (D19). | A crawler should not hammer a single site. The shared start time keeps the request rate to a host the same however many hunters run; shared concurrency slots would need expiry for hunters that die. Defaults reviewed with OQ1. |
 | D13 | **Each service owns its copy of the message classes and AWS wiring** instead of sharing a common module. | Keeps the services independently deployable; the JSON on the queue is the contract. The duplication is small. |
-| D14 | **Every message is deleted after its handler runs, even if the handler failed.** Handlers report their own failures (D3). The one exception: an ungoliant-hunter or ungoliant-digester worker whose thread is interrupted leaves its message on the queue (D19). | There is no dead-letter queue, so a message that always fails would otherwise be redelivered forever. SQS may still deliver a message twice; ungoliant-hunter's visited set (D6) makes that harmless. |
+| D14 | **Every message is deleted after its handler runs, even if the handler failed.** Handlers report their own failures (D3). Two exceptions leave a message on the queue: a worker whose thread is interrupted (D19), and an ungoliant-hunter worker that cannot use the crawl state (D20), which also pauses for 2 s. | There is no dead-letter queue, so a message that always fails would otherwise be redelivered forever. An outage of the crawl state says nothing about the link, so dropping it would lose it; the pause stops the workers running through the backlog. SQS may still deliver a message twice. A repeated `page-links` message keeps its message id, so its claim is accepted (D20) and the URL is fetched again; the page is counted once and the repeated links are dropped, but a failed fetch may be reported twice. |
 | D15 | **Seeding is a command-line mode of the ungoliant-hunter jar** (`java -jar ungoliant-hunter.jar seed <url-file>`) that posts the URLs to `page-links` and exits; the ungoliant-hunter service only listens to queues. Seeds are sent as `PageLink` messages, one per URL, with depth −1 (set by `PageLink.seed`) so the service fetches them at depth 0. | URLs can be added to a running crawl at any time without restarting the service, and there is only one way in. Reusing `page-links` avoids an extra queue; a link's depth is that of the page it was found on, so −1 places a seed one level above depth 0. Seed mode wires no crawler, handler or listener. |
 | D16 | **A local nginx test site is the default crawl target**; the real-web seeds are kept for a live demo. | Real sites are slow, change and need internet, so their results can't be checked. The test site gives the same, known result on every run, and each page tests one behaviour. |
 | D17 | **ungoliant-hunter ignores robots.txt.** | It is not part of the [requirements](#requirements), so it is left out. A real crawler should honour it; the plan is under [Other enhancements](#other-enhancements). |
 | D18 | **`@Async` is enabled in every service.** ungoliant-sentinel's `AsyncConfig` provides a virtual-thread executor (threads named `ungoliant-sentinel-async-N`, 5 s drain at shutdown) and a handler that logs exceptions from `void` `@Async` methods; ungoliant-hunter's and ungoliant-digester's define the schedulers their workers run on (D19). | In ungoliant-sentinel any bean can run work asynchronously without blocking a queue listener, and the executor is handed to Spring explicitly, so it is never confused with another executor bean. Nothing uses `@Async` yet. |
-| D19 | **ungoliant-hunter and ungoliant-digester consume their queues with repeating tasks on their own schedulers.** Once the application is ready, one task per worker is scheduled on a `ThreadPoolTaskScheduler` with as many threads: `max-concurrent-fetches` in ungoliant-hunter (threads `page-links-N`) and `max-concurrent-pages` in ungoliant-digester (`pages-N`), both 10 by default. Each run long-polls for one message, handles it on the same thread and then deletes it; the next run starts 100 ms later. `page-links` has a 120 s visibility timeout; `pages` keeps the default 30 s. | The backlog stays in SQS instead of in a service's memory, so work in progress is not lost if a service crashes: its messages are redelivered. The worker count caps the work in progress, and workers only take work they can do (backpressure), so several instances could share a queue (ungoliant-hunter first needs shared crawl state). The scheduler owns the threads and the repetition, so there is no hand-written polling loop. The longer timeout on `page-links` covers waiting for a host slot plus the request timeout. |
+| D19 | **ungoliant-hunter and ungoliant-digester consume their queues with repeating tasks on their own schedulers.** Once the application is ready, one task per worker is scheduled on a `ThreadPoolTaskScheduler` with as many threads: `max-concurrent-fetches` in ungoliant-hunter (threads `page-links-N`) and `max-concurrent-pages` in ungoliant-digester (`pages-N`), both 10 by default. Each run long-polls for one message, handles it on the same thread and then deletes it; the next run starts 100 ms later. `page-links` has a 120 s visibility timeout; `pages` keeps the default 30 s. | The backlog stays in SQS instead of in a service's memory, so work in progress is not lost if a service crashes: its messages are redelivered. The worker count caps the work in progress, and workers only take work they can do (backpressure), so several instances can share a queue (D20). The scheduler owns the threads and the repetition, so there is no hand-written polling loop. The longer timeout on `page-links` covers waiting for a host slot plus the request timeout. |
+| D20 | **The crawl state is shared in DynamoDB** (table `crawl-state`, class `CrawlStateDDB`): claimed URLs, the page count, seed hosts and each host's next start time. A URL is claimed and counted in one transaction, recording the SQS message id; the same message may claim it again. The state is never expired. | Several hunters then apply the crawl limits as one, and restarts keep them. Conditional writes make each change atomic without locks. The message id lets a link survive a hunter that dies after claiming it: the redelivered message is accepted, while other messages for the URL are not. DynamoDB comes with LocalStack. Host start times assume the instances' clocks agree. |
 
 ## Open questions
 
@@ -365,27 +406,28 @@ follows robots.txt by default, so it is the first enhancement to add. The plan:
 | **One big site can use up most of the page cap** (OQ1). | In the real-web run, 63 of the 89 pages came from `en.wikipedia.org`. |
 | **Domains are compared by exact host** (OQ2). | `www.example.com` and `example.com` count as different sites for grouping, politeness and same-domain-only. |
 | **Some failure reasons are vague** (OQ3). | An unknown host is reported as just `ConnectException`; the S3 dump has the full stack trace. |
-| **The visited-URL set lives in ungoliant-hunter's memory.** | A restarted ungoliant-hunter may fetch pages again; two ungoliant-hunter instances would not share it. |
+| **The crawl state is never cleared.** | Once the page cap is used, new seeds are rejected until the stack is removed or the table is cleared. |
+| **Concurrent requests per host are limited per instance.** | With N hunters, a slow host can have up to 2 × N requests in progress, although they still start 500 ms apart. |
+| **Every page claim updates one counter item.** | Many instances would collide on it and retry; the page cap would need a split counter to scale far. |
 | **A message that fails is deleted, not retried** (D14). | No dead-letter queue: the failure is reported to ungoliant-sentinel, but the message cannot be replayed from SQS. |
-| **SQS delivers at least once.** | A page can occasionally be parsed twice; its links are then offered twice, and ungoliant-hunter's visited set drops the repeats. |
+| **SQS delivers at least once.** | A page can occasionally be parsed twice; its links are then offered twice, and the claim on each URL (D20) drops the repeats. |
 | **robots.txt is ignored** (D17). | It is not part of the requirements; see the proposal under [Other enhancements](#other-enhancements). |
 
 ## Production considerations
 
 What would change to run this on real AWS:
 
-- **Credentials:** no change in code. Set `AWS_ENDPOINT` to an empty value (`AWS_ENDPOINT=`): the services then use
-  the default AWS credential chain, so an IAM role per service (least privilege: each queue and S3 prefix it needs) is
-  enough. Left unset, it defaults to LocalStack on `localhost:4566`.
+- **Credentials:** no change in code. Set `AWS_ENDPOINT` to an empty value (`AWS_ENDPOINT=`): the services then use the
+  default AWS credential chain, so an IAM role per service (least privilege: each queue, S3 prefix and table it needs)
+  is enough. Left unset, it defaults to LocalStack on `localhost:4566`.
 - **Dead-letter queues** with a redrive policy instead of deleting failed messages (D14), so they can be replayed.
 - **S3 lifecycle rules** to expire `pages/` and `errors/` after a few days.
-- **Scaling:** ungoliant-digester and ungoliant-sentinel scale out freely (more instances on the same queue).
-  ungoliant-hunter needs its visited-URL set and per-host limits in a shared store (Redis or DynamoDB) before it can run
-  as several instances.
+- **Scaling:** all three services scale out (more instances on the same queue). The hunter's limits on shared state are
+  listed under [Known issues](#known-issues).
 - **Per-host ordering or exclusivity:** ungoliant-digester already sets the host as message group id on the standard
   `page-links` queue (fair delivery, D7). A FIFO queue with the same group ids would go further: at most one message per
-  host in flight, so per-host concurrency of 1 without any throttle state, shared across ungoliant-hunter instances, at
-  the cost of FIFO throughput limits.
+  host in flight, so per-host concurrency of 1 without any concurrency state, shared across ungoliant-hunter instances,
+  at the cost of FIFO throughput limits.
 - **Observability:** metrics for pages fetched, skipped and failed, queue depth and fetch latency (Spring Boot
   Actuator + Micrometer), and a correlation id carried through the messages for tracing.
 - **Real email** through SES in ungoliant-sentinel's `EmailSender`, with rate limiting so a broken site doesn't flood a
@@ -407,10 +449,12 @@ Not done, roughly in order of value:
 7. **Fairer use of the page cap** across sites, e.g. a per-host page limit (OQ1).
 8. **A bounded queue** that drops the oldest entries when it grows too large (D9), once it is clear which entries to
    drop and how to report them.
-9. **A persistent, shared visited-URL set**, so ungoliant-hunter can restart and scale out.
-10. **A size cap on downloaded pages** (non-HTML responses are already discarded unread).
-11. **Real email delivery** in ungoliant-sentinel (D11).
-12. **Housekeeping:** expire pages and dumps in S3; optionally write the extracted links to a file as well as the log.
+9. **Forgetting the crawl state**, so a new crawl can start without removing the stack, e.g. a run id kept with each
+   item, or an expiry time.
+10. **Per-host concurrency shared across instances** (D12).
+11. **A size cap on downloaded pages** (non-HTML responses are already discarded unread).
+12. **Real email delivery** in ungoliant-sentinel (D11).
+13. **Housekeeping:** expire pages and dumps in S3; optionally write the extracted links to a file as well as the log.
 
 ## The test site
 
@@ -455,7 +499,7 @@ apart), posted to a fresh stack after its automatic test-site seed. The counts l
 | Parse failures | 0 |
 | Emails logged by ungoliant-sentinel | 2 |
 
-These figures were measured with ungoliant-digester processing one page at a time.
+These figures were measured with one hunter and with ungoliant-digester processing one page at a time.
 
 The page cap was reached about 40 seconds after seeding. 63 of the fetched pages were on `en.wikipedia.org`
 (see OQ1). At that point `page-links` held 43,831 messages, none of which could be fetched any more. About five
@@ -467,7 +511,7 @@ and a half minutes after seeding, 19,177 were still queued (see [Known issues](#
 ungoliant-hunter/    producer: crawl limits, per-host throttle, fetcher, S3/SQS publishing, and the seed command
 ungoliant-digester/  consumer: link extraction (jsoup), sending links back, parse failures
 ungoliant-sentinel/  alerter: failure listeners, email composition, logging email sender
-localstack/          init script creating the bucket and queues
+localstack/          init script creating the bucket, queues and table
 seeds/               seed files: the local test site and the real web
 test-site/           nginx config and fixture pages for predictable end-to-end runs
 ```
@@ -479,7 +523,7 @@ The services follow the same package rules:
 | Package | Holds |
 |---|---|
 | `config/` | Every `@Configuration` and `@ConfigurationProperties` class, the service's own and the AWS ones. |
-| `aws/` | What talks to AWS: one concrete S3 store class named after what it stores. In ungoliant-hunter and ungoliant-digester also one `*Queue` class per queue (queue name from properties, queue URL looked up when the class is created), which sends, or receives and deletes, and the message records. |
+| `aws/` | What talks to AWS: one concrete S3 store class named after what it stores; ungoliant-hunter's `CrawlStateDDB` for DynamoDB. In ungoliant-hunter and ungoliant-digester also one `*Queue` class per queue (queue name from properties, queue URL looked up when the class is created), which sends, or receives and deletes, and the message records. |
 | `services/<queue>/` | One package per incoming queue: its listener (named after the queue), its handler, and helpers only that handler uses. ungoliant-sentinel's listener also polls, and its message record lives here. A missing queue stops startup. |
 | `services/` | Classes shared by more than one part of the service, such as `FailureReporter`. |
 
@@ -501,7 +545,7 @@ ungoliant-hunter                      ungoliant-digester              ungoliant-
 ├── aws/                              ├── aws/                        ├── aws/
 │   PageStore, PageLinkQueue,         │   PageStore, PageQueue,       │   DumpStore
 │   PageQueue, FailureReportQueue,    │   PageLinkQueue,              └── services/failures/
-│   PageLink, Page,                   │   FailureReportQueue,             FailuresListener,
+│   CrawlStateDDB, PageLink, Page,    │   FailureReportQueue,             FailuresListener,
 │   FailureReport                     │   Page, PageLink,                 FailureQueueListeners,
 └── services/                         │   FailureReport                   FailureNotifier, FailureReport,
     FailureReporter, UrlNormalizer    └── services/                       Email, EmailSender

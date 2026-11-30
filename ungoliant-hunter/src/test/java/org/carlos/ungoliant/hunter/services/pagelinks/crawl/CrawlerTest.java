@@ -1,7 +1,9 @@
 package org.carlos.ungoliant.hunter.services.pagelinks.crawl;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.doThrow;
@@ -9,6 +11,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -17,7 +20,10 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+import org.carlos.ungoliant.hunter.aws.CrawlStateDDB;
 import org.carlos.ungoliant.hunter.aws.FailureReport;
 import org.carlos.ungoliant.hunter.aws.FailureReportQueue;
 import org.carlos.ungoliant.hunter.aws.Page;
@@ -26,6 +32,7 @@ import org.carlos.ungoliant.hunter.aws.PageStore;
 import org.carlos.ungoliant.hunter.services.FailureReporter;
 import org.carlos.ungoliant.hunter.support.TestHttpServer;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 
@@ -40,15 +47,29 @@ class CrawlerTest {
     private final FailureReportQueue failureQueue = mock(FailureReportQueue.class);
     private final Clock clock = Clock.fixed(NOW, ZoneOffset.UTC);
 
+    private final CrawlStateDDB state = mock(CrawlStateDDB.class);
+
     private final Crawler crawler = new Crawler(
-        new CrawlPolicy(1, 100, false),
-        new HostThrottle(2, Duration.ZERO),
+        new CrawlPolicy(1, 100, false, state),
+        new HostThrottle(2, Duration.ZERO, state),
         new PageFetcher(client, Duration.ofSeconds(2), "test-agent"),
         store,
         pageQueue,
         new FailureReporter(store, failureQueue, clock),
         clock
     );
+
+    /** Each URL can be claimed once, and no host has to be waited for. */
+    @BeforeEach
+    void freshCrawlState() {
+        final Set<Object> claimed = new HashSet<>();
+        when(state.claim(any(), any(), anyInt()))
+            .thenAnswer(
+                call -> claimed
+                    .add(call.getArgument(0)) ? CrawlStateDDB.Claim.CLAIMED : CrawlStateDDB.Claim.ALREADY_SEEN
+            );
+        when(state.reserveStart(any(), any())).thenReturn(Duration.ZERO);
+    }
 
     @AfterEach
     void tearDown() {
@@ -61,7 +82,7 @@ class CrawlerTest {
         server.respond("/ok", 200, "text/html", "<html>hello</html>");
         final URI url = server.url("/ok");
 
-        crawler.crawl(url, 0);
+        crawler.crawl(url, 0, "m1");
 
         final String key = Crawler.pageKey(url.toString());
         assertThat(stored(key, "text/html")).isEqualTo("<html>hello</html>");
@@ -72,9 +93,9 @@ class CrawlerTest {
     void oneBadFetchDoesNotAffectTheOthers() throws Exception {
         server.respond("/ok", 200, "text/html", "<html>ok</html>").respond("/missing", 404, "text/html", "gone");
 
-        crawler.crawl(server.url("/ok"), 0);
-        crawler.crawl(server.url("/missing"), 0);
-        crawler.crawl(URI.create("http://127.0.0.1:1/refused"), 0);
+        crawler.crawl(server.url("/ok"), 0, "m1");
+        crawler.crawl(server.url("/missing"), 0, "m1");
+        crawler.crawl(URI.create("http://127.0.0.1:1/refused"), 0, "m1");
 
         final ArgumentCaptor<Page> pages = ArgumentCaptor.forClass(Page.class);
         verify(pageQueue).send(pages.capture());
@@ -89,7 +110,7 @@ class CrawlerTest {
         server.respond("/missing", 404, "text/html", "gone");
         final String url = server.url("/missing").toString();
 
-        crawler.crawl(URI.create(url), 0);
+        crawler.crawl(URI.create(url), 0, "m1");
 
         final String key = FailureReporter.reportKey(url, NOW);
         assertThat(sentFailureReports())
@@ -102,7 +123,7 @@ class CrawlerTest {
     void nonHtmlIsSkippedQuietly() throws Exception {
         server.respond("/file.pdf", 200, "application/pdf", "%PDF");
 
-        crawler.crawl(server.url("/file.pdf"), 0);
+        crawler.crawl(server.url("/file.pdf"), 0, "m1");
 
         verifyNoInteractions(store, pageQueue, failureQueue);
     }
@@ -111,9 +132,9 @@ class CrawlerTest {
     void urlsRejectedByThePolicyAreNotFetched() throws Exception {
         server.respond("/ok", 200, "text/html", "<html></html>");
 
-        assertThat(crawler.crawl(server.url("/ok"), 0)).isEqualTo(CrawlPolicy.Decision.ACCEPTED);
-        assertThat(crawler.crawl(server.url("/ok"), 1)).isEqualTo(CrawlPolicy.Decision.ALREADY_SEEN);
-        assertThat(crawler.crawl(server.url("/deep"), 2)).isEqualTo(CrawlPolicy.Decision.TOO_DEEP);
+        assertThat(crawler.crawl(server.url("/ok"), 0, "m1")).isEqualTo(CrawlPolicy.Decision.ACCEPTED);
+        assertThat(crawler.crawl(server.url("/ok"), 1, "m1")).isEqualTo(CrawlPolicy.Decision.ALREADY_SEEN);
+        assertThat(crawler.crawl(server.url("/deep"), 2, "m1")).isEqualTo(CrawlPolicy.Decision.TOO_DEEP);
 
         verify(pageQueue, times(1)).send(any());
     }
@@ -123,13 +144,23 @@ class CrawlerTest {
         doThrow(new IllegalStateException("S3 unavailable")).when(store).put(any(), any(), any());
         server.respond("/ok", 200, "text/html", "<html></html>");
 
-        crawler.crawl(server.url("/ok"), 0);
+        crawler.crawl(server.url("/ok"), 0, "m1");
 
         assertThat(sentFailureReports()).singleElement().satisfies(report -> {
             assertThat(report.reason()).isEqualTo("S3 unavailable");
             assertThat(report.s3Key()).isNull();
         });
         verifyNoInteractions(pageQueue);
+    }
+
+    @Test
+    void anUnavailableCrawlStateIsNotReportedAsAFailedFetch() {
+        when(state.reserveStart(any(), any())).thenThrow(new CrawlStateDDB.UnavailableException("down"));
+
+        assertThatThrownBy(() -> crawler.crawl(server.url("/ok"), 0, "m1"))
+            .isInstanceOf(CrawlStateDDB.UnavailableException.class);
+
+        verifyNoInteractions(store, pageQueue, failureQueue);
     }
 
     /** The content written to the store under {@code key}. */
